@@ -118,6 +118,7 @@ export interface ShakeStats {
 export type EntryLike = { type: string; [key: string]: unknown };
 
 const STATE_TYPE = "pi-shake";
+const STATUS_WIDGET_KEY = "pi-shake";
 const DEFAULT_OPTIONS: ShakeOptions = {
   toolThreshold: 2000,
   blockThreshold: 12000,
@@ -485,6 +486,113 @@ export function rebuildEntries(
 }
 
 /**
+ * Remove existing `pi-shake` custom state entries and labels left without a
+ * target, splicing them out of the entry graph so surviving entries stay
+ * connected. Also resolves the active branch's real leaf entry.
+ */
+export function spliceOutStateEntries(
+  entries: EntryLike[],
+  currentLeafId?: string | null,
+): { entries: EntryLike[]; byId: Map<string, EntryLike>; realLeaf: EntryLike | undefined } {
+  const isStateEntry = (e: EntryLike): boolean => e.type === "custom" && e.customType === STATE_TYPE;
+  const entryById = new Map<string, EntryLike>();
+  const removedParentById = new Map<string, string | null>();
+  for (const e of entries) {
+    if (e.type !== "session" && typeof e.id === "string") {
+      entryById.set(e.id, e);
+      if (isStateEntry(e)) {
+        removedParentById.set(e.id, typeof e.parentId === "string" ? e.parentId : null);
+      }
+    }
+  }
+
+  const resolveUp = (id: string | null | undefined): string | null => {
+    let cur = typeof id === "string" ? id : null;
+    const seen = new Set<string>();
+    while (typeof cur === "string" && removedParentById.has(cur)) {
+      if (seen.has(cur)) return null;
+      seen.add(cur);
+      cur = removedParentById.get(cur) ?? null;
+    }
+    return cur;
+  };
+
+  // Dropping a label can leave another label without a target. Splice each
+  // dropped label through its own parent, which need not be its target.
+  let foundDroppedLabel: boolean;
+  do {
+    foundDroppedLabel = false;
+    for (const [id, e] of entryById) {
+      if (e.type === "label" && !removedParentById.has(id) &&
+          typeof e.targetId === "string" && removedParentById.has(e.targetId) && resolveUp(e.targetId) === null) {
+        removedParentById.set(id, typeof e.parentId === "string" ? e.parentId : null);
+        foundDroppedLabel = true;
+      }
+    }
+  } while (foundDroppedLabel);
+
+  // Pi can cut at a zero-message entry. Advance a removed cut along the
+  // original ancestor path to the first survivor, never into summarized entries.
+  const resolveFirstKeptId = (compEntry: EntryLike): string => {
+    const rawFirst = compEntry.firstKeptEntryId as string;
+    const chain: EntryLike[] = [];
+    let cur: EntryLike | undefined = compEntry;
+    const seen = new Set<string>();
+    while (cur && typeof cur.id === "string" && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      chain.push(cur);
+      cur = typeof cur.parentId === "string" ? entryById.get(cur.parentId) : undefined;
+    }
+    chain.reverse();
+    let passedTarget = false;
+    for (const node of chain) {
+      if (node.id === rawFirst) passedTarget = true;
+      if (passedTarget && typeof node.id === "string" && !removedParentById.has(node.id)) {
+        return node.id;
+      }
+    }
+    return typeof compEntry.id === "string" ? compEntry.id : rawFirst;
+  };
+
+  const withoutState: EntryLike[] = [];
+  for (const e of entries) {
+    if (isStateEntry(e) || (typeof e.id === "string" && removedParentById.has(e.id))) continue;
+    let next = e;
+    if (typeof e.parentId === "string" && removedParentById.has(e.parentId)) {
+      next = { ...next, parentId: resolveUp(e.parentId) };
+    }
+    if (e.type === "compaction" && typeof e.firstKeptEntryId === "string" && removedParentById.has(e.firstKeptEntryId)) {
+      next = { ...next, firstKeptEntryId: resolveFirstKeptId(e) };
+    }
+    if (e.type === "branch_summary" && typeof e.fromId === "string" && removedParentById.has(e.fromId)) {
+      next = { ...next, fromId: resolveUp(e.fromId) ?? "root" };
+    }
+    if (e.type === "label" && typeof e.targetId === "string" && removedParentById.has(e.targetId)) {
+      const targetId = resolveUp(e.targetId);
+      if (targetId === null) continue;
+      next = { ...next, targetId };
+    }
+    withoutState.push(next);
+  }
+
+  const byId = new Map<string, EntryLike>();
+  for (const e of withoutState) {
+    if (e.type !== "session" && typeof e.id === "string") byId.set(e.id, e);
+  }
+  const resolvedLeafId = resolveUp(currentLeafId);
+  let realLeaf: EntryLike | undefined = typeof resolvedLeafId === "string" ? byId.get(resolvedLeafId) : undefined;
+  if (!realLeaf) {
+    const hasParent = new Set<string>();
+    for (const e of withoutState) if (typeof e.parentId === "string") hasParent.add(e.parentId);
+    for (const e of withoutState) {
+      if (e.type !== "session" && typeof e.id === "string" && !hasParent.has(e.id)) realLeaf = e;
+    }
+  }
+
+  return { entries: withoutState, byId, realLeaf };
+}
+
+/**
  * Signed thinking blocks (Anthropic) must normally be replayed verbatim in
  * multi-turn requests. Dropping them is only safe when the active model is
  * not anthropic-messages, or when pi sends the thinking-binding-controls
@@ -562,6 +670,12 @@ export function shouldSkipAutoCompaction(args: {
 export default function (pi: ExtensionAPI) {
   let modes: ShakeModes = { tools: false, images: false, thinking: false };
   let opts: ShakeOptions = { ...DEFAULT_OPTIONS };
+  let statusWidgetVisible = false;
+
+  const clearStatusWidget = (ctx: ExtensionContext): void => {
+    if (statusWidgetVisible && ctx.hasUI) ctx.ui.setWidget(STATUS_WIDGET_KEY, undefined);
+    statusWidgetVisible = false;
+  };
 
   // Reconstruct shaken-modes from the session (last pi-shake entry wins).
   pi.on("session_start", async (_event, ctx) => {
@@ -578,6 +692,8 @@ export default function (pi: ExtensionAPI) {
       opts = { ...DEFAULT_OPTIONS, ...(stateData.opts ?? {}) };
     }
   });
+
+  pi.on("input", (_event, ctx) => clearStatusWidget(ctx));
 
   // Keep the live in-memory message list slim until the session is re-read.
   pi.on("context", async (event, ctx) => {
@@ -639,6 +755,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   const rebuildHistory = async (ctx: ExtensionCommandContext, wanted: ShakeModes): Promise<void> => {
+    clearStatusWidget(ctx);
     if (!ctx.isIdle()) {
       ctx.ui.notify("shake: wait for the agent to finish before rebuilding history", "warning");
       return;
@@ -677,20 +794,12 @@ export default function (pi: ExtensionAPI) {
     };
 
     // Normalize state: exactly one pi-shake entry, chained onto the current leaf.
-    const withoutState = rebuilt.filter((e) => !(e.type === "custom" && e.customType === STATE_TYPE));
-    // Index the real (non-state) entries and find their leaf — the last
-    // entry that is not a parent of any other. The new state entry chains
-    // onto this real leaf (never onto an old state entry, which is filtered
-    // out of the file), so the branch stays connected and pi's projection
-    // is not left empty on a re-shake.
-    const byId = new Map<string, EntryLike>();
-    for (const e of withoutState) if (typeof e.id === "string") byId.set(e.id, e);
-    const hasParent = new Set<string>();
-    for (const e of withoutState) if (typeof e.parentId === "string") hasParent.add(e.parentId);
-    let realLeaf: EntryLike | undefined;
-    for (const e of withoutState) {
-      if (typeof e.id === "string" && !hasParent.has(e.id)) realLeaf = e;
-    }
+    // Splice old pi-shake state entries out of parentId / compaction pointers
+    // so entries appended after an earlier shake stay connected to pre-shake history.
+    const { entries: withoutState, byId, realLeaf } = spliceOutStateEntries(
+      rebuilt,
+      ctx.sessionManager.getLeafId(),
+    );
     const usedIds = new Set<string>();
     for (const e of withoutState) if (typeof e.id === "string") usedIds.add(e.id);
     let stateId = "";
@@ -707,7 +816,7 @@ export default function (pi: ExtensionAPI) {
       customType: STATE_TYPE,
       data: { v: 1, modes: merged, opts },
       id: stateId,
-      parentId: realLeaf?.id ?? ctx.sessionManager.getLeafId(),
+      parentId: realLeaf?.id ?? null,
       timestamp: new Date().toISOString(),
     };
     // pi's footer and the auto-compaction trigger both anchor to the last
@@ -796,7 +905,8 @@ export default function (pi: ExtensionAPI) {
     }
     lines.push("usage: /shake tools|images|thinking|all — rebuilds the session file in place");
     if (ctx.hasUI) {
-      ctx.ui.setWidget("pi-shake", lines);
+      ctx.ui.setWidget(STATUS_WIDGET_KEY, lines);
+      statusWidgetVisible = true;
       ctx.ui.notify(lines[0] ?? "", "info");
     } else {
       ctx.ui.notify(lines.join(" | "), "info");
@@ -813,7 +923,8 @@ export default function (pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       const kind = (args ?? "").trim().toLowerCase();
       if (kind === "") {
-        showStatus(ctx);
+        if (ctx.hasUI && statusWidgetVisible) clearStatusWidget(ctx);
+        else showStatus(ctx);
         return;
       }
       if ((KINDS as readonly string[]).includes(kind)) {
