@@ -402,6 +402,37 @@ const b64 = (n: number): string => Buffer.from(big(n)).toString("base64");
   check("compaction with no non-state entry after state target falls back to compaction id", fbSpliced.byId.get("cf")?.firstKeptEntryId === "cf");
   check("label targeting removed state entry reparents targetId to e1", fbSpliced.byId.get("l1")?.targetId === "e1");
 
+  const s: EntryLike = { type: "custom", customType: "pi-shake", id: "s", parentId: null };
+  const m: EntryLike = { type: "message", id: "m", parentId: "s", message: { role: "user", content: "hi" } };
+  const l: EntryLike = { type: "label", id: "l", parentId: "m", targetId: "s", label: "mark" };
+  const a: EntryLike = { type: "message", id: "a", parentId: "l", message: { role: "assistant", content: "hello" } };
+  const c: EntryLike = { type: "compaction", id: "c", parentId: "a", firstKeptEntryId: "l", summary: "sum", tokensBefore: 100 };
+  const droppedLabel = spliceOutStateEntries([header, s, m, l, a, c], "c");
+  check("spliceOutStateEntries drops a label targeting a removed root state", !droppedLabel.entries.some((e) => e.id === "l"));
+  check("spliceOutStateEntries reparents a child of a dropped label to the label's parent", droppedLabel.byId.get("a")?.parentId === "m");
+  check("spliceOutStateEntries advances a compaction cut from a dropped label to its surviving child", droppedLabel.byId.get("c")?.firstKeptEntryId === "a");
+  const droppedLabelPath: unknown[] = [];
+  for (let node = droppedLabel.byId.get("c"); node && !droppedLabelPath.includes(node.id);) {
+    droppedLabelPath.push(node.id);
+    node = typeof node.parentId === "string" ? droppedLabel.byId.get(node.parentId) : undefined;
+  }
+  check("spliceOutStateEntries preserves the branch from c back to m", droppedLabelPath.join(",") === "c,a,m");
+
+  const sibling: EntryLike = { ...a, id: "sibling", parentId: "m" };
+  const droppedLeaf = spliceOutStateEntries([header, s, m, l, sibling], "l");
+  check("spliceOutStateEntries resolves a dropped active label to its parent rather than a later sibling", droppedLeaf.realLeaf?.id === "m");
+
+  const cutAtState = spliceOutStateEntries([header, s, { ...l, parentId: "s" }, a, { ...c, firstKeptEntryId: "s" }], "c");
+  check("spliceOutStateEntries skips a dropped label immediately after a removed state cut", cutAtState.byId.get("c")?.firstKeptEntryId === "a");
+
+  const labelOnLabel: EntryLike = { ...l, id: "ll", targetId: "l" };
+  const summaryOnLabel: EntryLike = { ...b1, parentId: "ll", fromId: "ll" };
+  const labelChain = spliceOutStateEntries([header, s, m, labelOnLabel, { ...l, parentId: "s" }, summaryOnLabel], "b1");
+  check("spliceOutStateEntries discovers a dropped label targeting a later dropped label", !labelChain.byId.has("ll"));
+  check("spliceOutStateEntries redirects branch_summary.fromId through a dropped label's own parent", labelChain.byId.get("b1")?.fromId === "m");
+  const retainedLabel = spliceOutStateEntries([header, s, m, l, labelOnLabel], "ll");
+  check("spliceOutStateEntries retains a label whose target resolves through a dropped label", retainedLabel.byId.get("ll")?.targetId === "m");
+
   // Full walk from realLeaf back to root reaches sys without gaps
   const walked: string[] = [];
   let cur: EntryLike | undefined = spliced.realLeaf;

@@ -486,10 +486,9 @@ export function rebuildEntries(
 }
 
 /**
- * Remove existing `pi-shake` custom state entries while splicing them out of
- * the entry graph so entries appended after an earlier `/shake` stay connected
- * to their pre-shake ancestors (`parentId`, `compaction.firstKeptEntryId`, and
- * `branch_summary.fromId`). Also resolves the active branch's real leaf entry.
+ * Remove existing `pi-shake` custom state entries and labels left without a
+ * target, splicing them out of the entry graph so surviving entries stay
+ * connected. Also resolves the active branch's real leaf entry.
  */
 export function spliceOutStateEntries(
   entries: EntryLike[],
@@ -497,12 +496,12 @@ export function spliceOutStateEntries(
 ): { entries: EntryLike[]; byId: Map<string, EntryLike>; realLeaf: EntryLike | undefined } {
   const isStateEntry = (e: EntryLike): boolean => e.type === "custom" && e.customType === STATE_TYPE;
   const entryById = new Map<string, EntryLike>();
-  const stateParentById = new Map<string, string | null>();
+  const removedParentById = new Map<string, string | null>();
   for (const e of entries) {
     if (e.type !== "session" && typeof e.id === "string") {
       entryById.set(e.id, e);
       if (isStateEntry(e)) {
-        stateParentById.set(e.id, typeof e.parentId === "string" ? e.parentId : null);
+        removedParentById.set(e.id, typeof e.parentId === "string" ? e.parentId : null);
       }
     }
   }
@@ -510,18 +509,30 @@ export function spliceOutStateEntries(
   const resolveUp = (id: string | null | undefined): string | null => {
     let cur = typeof id === "string" ? id : null;
     const seen = new Set<string>();
-    while (typeof cur === "string" && stateParentById.has(cur)) {
+    while (typeof cur === "string" && removedParentById.has(cur)) {
       if (seen.has(cur)) return null;
       seen.add(cur);
-      cur = stateParentById.get(cur) ?? null;
+      cur = removedParentById.get(cur) ?? null;
     }
     return cur;
   };
 
-  // When prepareCompaction cuts right after a pi-shake state entry, Pi backs
-  // cutIndex over zero-message entries and sets compaction.firstKeptEntryId to
-  // that state entry's id. Advance it along the compaction's ancestor path to
-  // the first non-state kept entry so buildContextEntries() still finds it.
+  // Dropping a label can leave another label without a target. Splice each
+  // dropped label through its own parent, which need not be its target.
+  let foundDroppedLabel: boolean;
+  do {
+    foundDroppedLabel = false;
+    for (const [id, e] of entryById) {
+      if (e.type === "label" && !removedParentById.has(id) &&
+          typeof e.targetId === "string" && removedParentById.has(e.targetId) && resolveUp(e.targetId) === null) {
+        removedParentById.set(id, typeof e.parentId === "string" ? e.parentId : null);
+        foundDroppedLabel = true;
+      }
+    }
+  } while (foundDroppedLabel);
+
+  // Pi can cut at a zero-message entry. Advance a removed cut along the
+  // original ancestor path to the first survivor, never into summarized entries.
   const resolveFirstKeptId = (compEntry: EntryLike): string => {
     const rawFirst = compEntry.firstKeptEntryId as string;
     const chain: EntryLike[] = [];
@@ -536,7 +547,7 @@ export function spliceOutStateEntries(
     let passedTarget = false;
     for (const node of chain) {
       if (node.id === rawFirst) passedTarget = true;
-      if (passedTarget && !isStateEntry(node) && typeof node.id === "string") {
+      if (passedTarget && typeof node.id === "string" && !removedParentById.has(node.id)) {
         return node.id;
       }
     }
@@ -545,20 +556,20 @@ export function spliceOutStateEntries(
 
   const withoutState: EntryLike[] = [];
   for (const e of entries) {
-    if (isStateEntry(e)) continue;
+    if (isStateEntry(e) || (typeof e.id === "string" && removedParentById.has(e.id))) continue;
     let next = e;
-    if (typeof e.parentId === "string" && stateParentById.has(e.parentId)) {
+    if (typeof e.parentId === "string" && removedParentById.has(e.parentId)) {
       next = { ...next, parentId: resolveUp(e.parentId) };
     }
-    if (e.type === "compaction" && typeof e.firstKeptEntryId === "string" && stateParentById.has(e.firstKeptEntryId)) {
+    if (e.type === "compaction" && typeof e.firstKeptEntryId === "string" && removedParentById.has(e.firstKeptEntryId)) {
       next = { ...next, firstKeptEntryId: resolveFirstKeptId(e) };
     }
-    if (e.type === "branch_summary" && typeof e.fromId === "string" && stateParentById.has(e.fromId)) {
+    if (e.type === "branch_summary" && typeof e.fromId === "string" && removedParentById.has(e.fromId)) {
       next = { ...next, fromId: resolveUp(e.fromId) ?? "root" };
     }
-    if (e.type === "label" && typeof e.targetId === "string" && stateParentById.has(e.targetId)) {
+    if (e.type === "label" && typeof e.targetId === "string" && removedParentById.has(e.targetId)) {
       const targetId = resolveUp(e.targetId);
-      if (!targetId) continue;
+      if (targetId === null) continue;
       next = { ...next, targetId };
     }
     withoutState.push(next);
@@ -805,7 +816,7 @@ export default function (pi: ExtensionAPI) {
       customType: STATE_TYPE,
       data: { v: 1, modes: merged, opts },
       id: stateId,
-      parentId: realLeaf?.id ?? ctx.sessionManager.getLeafId(),
+      parentId: realLeaf?.id ?? null,
       timestamp: new Date().toISOString(),
     };
     // pi's footer and the auto-compaction trigger both anchor to the last
