@@ -118,6 +118,7 @@ export interface ShakeStats {
 export type EntryLike = { type: string; [key: string]: unknown };
 
 const STATE_TYPE = "pi-shake";
+const STATUS_WIDGET_KEY = "pi-shake";
 const DEFAULT_OPTIONS: ShakeOptions = {
   toolThreshold: 2000,
   blockThreshold: 12000,
@@ -658,6 +659,12 @@ export function shouldSkipAutoCompaction(args: {
 export default function (pi: ExtensionAPI) {
   let modes: ShakeModes = { tools: false, images: false, thinking: false };
   let opts: ShakeOptions = { ...DEFAULT_OPTIONS };
+  let statusWidgetVisible = false;
+
+  const clearStatusWidget = (ctx: ExtensionContext): void => {
+    if (statusWidgetVisible && ctx.hasUI) ctx.ui.setWidget(STATUS_WIDGET_KEY, undefined);
+    statusWidgetVisible = false;
+  };
 
   // Reconstruct shaken-modes from the session (last pi-shake entry wins).
   pi.on("session_start", async (_event, ctx) => {
@@ -674,6 +681,8 @@ export default function (pi: ExtensionAPI) {
       opts = { ...DEFAULT_OPTIONS, ...(stateData.opts ?? {}) };
     }
   });
+
+  pi.on("input", (_event, ctx) => clearStatusWidget(ctx));
 
   // Keep the live in-memory message list slim until the session is re-read.
   pi.on("context", async (event, ctx) => {
@@ -735,6 +744,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   const rebuildHistory = async (ctx: ExtensionCommandContext, wanted: ShakeModes): Promise<void> => {
+    clearStatusWidget(ctx);
     if (!ctx.isIdle()) {
       ctx.ui.notify("shake: wait for the agent to finish before rebuilding history", "warning");
       return;
@@ -884,7 +894,8 @@ export default function (pi: ExtensionAPI) {
     }
     lines.push("usage: /shake tools|images|thinking|all — rebuilds the session file in place");
     if (ctx.hasUI) {
-      ctx.ui.setWidget("pi-shake", lines);
+      ctx.ui.setWidget(STATUS_WIDGET_KEY, lines);
+      statusWidgetVisible = true;
       ctx.ui.notify(lines[0] ?? "", "info");
     } else {
       ctx.ui.notify(lines.join(" | "), "info");
@@ -901,7 +912,8 @@ export default function (pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       const kind = (args ?? "").trim().toLowerCase();
       if (kind === "") {
-        showStatus(ctx);
+        if (ctx.hasUI && statusWidgetVisible) clearStatusWidget(ctx);
+        else showStatus(ctx);
         return;
       }
       if ((KINDS as readonly string[]).includes(kind)) {

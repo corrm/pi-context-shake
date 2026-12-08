@@ -11,11 +11,14 @@ persisted history and the transcript are the shaken version (and any later
 
 | Command | Effect |
 |---|---|
-| `/shake` | Status: shaken modes, context usage, what can be removed |
+| `/shake` | Toggle the status widget: shaken modes, context usage, what can be removed |
 | `/shake tools` | Elide big tool results / bash output / long text blocks in history |
 | `/shake images` | Replace image blocks in history with one-line placeholders |
 | `/shake thinking` | Drop thinking/reasoning blocks from history |
 | `/shake all` | All of the above in one rebuild |
+
+The status widget also closes when you submit your next prompt or run a
+`/shake <mode>` rebuild.
 
 Thresholds (chars ≈ tokens/4): tool results / bash output > **2,000** chars become
 a one-line placeholder with a 200-char head preview; text blocks > **12,000**
@@ -84,5 +87,5 @@ Uninstall with `pi remove npm:pi-context-shake`.
 ```sh
 bun install
 bunx tsc --noEmit   # typecheck against @earendil-works/pi-coding-agent
-bun test.ts         # engine unit tests (message-level + entry-level rebuild)
+bun test.ts         # engine and extension tests
 ```

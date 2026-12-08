@@ -448,12 +448,13 @@ const b64 = (n: number): string => Buffer.from(big(n)).toString("base64");
       },
     } as unknown as Parameters<typeof shakeExtension>[0]);
 
+    const widgetCalls: [string, string[] | undefined][] = [];
     const makeCtx = () => {
       const current = readEntries();
       const nonHeader = current.filter((e) => e.type !== "session");
       const leaf = nonHeader[nonHeader.length - 1];
       return {
-        hasUI: false,
+        hasUI: true,
         model: { api: "openai-completions" },
         isIdle: () => true,
         getContextUsage: () => ({ tokens: 4000, contextWindow: 200000, percent: 2 }),
@@ -463,11 +464,14 @@ const b64 = (n: number): string => Buffer.from(big(n)).toString("base64");
           getEntries: () => nonHeader,
           setSessionFile: () => {},
         },
-        ui: { notify() {}, setWidget() {} },
+        ui: { notify() {}, setWidget(key: string, lines: string[] | undefined) { widgetCalls.push([key, lines]); } },
       };
     };
 
+    await cmdHandler!("", makeCtx());
     await cmdHandler!("tools", makeCtx());
+    const rebuildWidgetCall = widgetCalls.at(-1);
+    check("/shake tools clears the visible pi-shake widget", rebuildWidgetCall?.[0] === "pi-shake" && rebuildWidgetCall[1] === undefined);
     const afterFirst = readEntries();
     const firstShakeEntry = afterFirst[afterFirst.length - 1]!;
     check("first /shake appends pi-shake state entry at leaf", firstShakeEntry.type === "custom" && firstShakeEntry.customType === "pi-shake");
@@ -507,6 +511,43 @@ const b64 = (n: number): string => Buffer.from(big(n)).toString("base64");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+// --- Scenario 15: /shake status widget lifecycle ---------------------------
+{
+  let cmdHandler: ((args: string, ctx: unknown) => Promise<void>) | undefined;
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  shakeExtension({
+    on(name: string, handler: (event: unknown, ctx: unknown) => unknown) {
+      handlers.set(name, handler);
+    },
+    registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+      if (name === "shake") cmdHandler = def.handler;
+    },
+  } as unknown as Parameters<typeof shakeExtension>[0]);
+
+  const widgetCalls: [string, string[] | undefined][] = [];
+  const ctx = {
+    hasUI: true,
+    sessionManager: { getEntries: () => [] },
+    getContextUsage: () => undefined,
+    ui: { notify() {}, setWidget(key: string, lines: string[] | undefined) { widgetCalls.push([key, lines]); } },
+  };
+  const showStatus = () => cmdHandler!("", ctx);
+  const lastWidgetCall = () => widgetCalls.at(-1);
+  const widgetShown = () => lastWidgetCall()?.[0] === "pi-shake" && lastWidgetCall()?.[1]?.[0]?.startsWith("pi-shake:");
+  const widgetCleared = () => lastWidgetCall()?.[0] === "pi-shake" && lastWidgetCall()?.[1] === undefined;
+
+  await showStatus();
+  check("bare /shake shows the pi-shake status widget", widgetShown() === true);
+  await showStatus();
+  check("second bare /shake clears the pi-shake widget", widgetCleared());
+
+  await showStatus();
+  check("bare /shake reopens the widget after dismissal", widgetShown() === true);
+  await handlers.get("input")?.({ type: "input", text: "next turn", source: "interactive" }, ctx);
+  check("input for the next turn clears the pi-shake widget", widgetCleared());
+  await showStatus();
+  check("bare /shake reopens the widget after input", widgetShown() === true);
 }
 console.log(failures === 0 ? "\nall tests passed" : `\n${failures} test(s) FAILED`);
 process.exit(failures === 0 ? 0 : 1);
